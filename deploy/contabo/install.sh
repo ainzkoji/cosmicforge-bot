@@ -2,8 +2,8 @@
 # CosmicForge: full single-server install (Ubuntu 24.04, e.g. a Contabo VPS).
 # Follows docs/INSTALL_SINGLE_SERVER.md. Run as root. Secrets are generated ON THE SERVER and never printed.
 #
-#   Phase 1 (once):  sudo bash install.sh keygen
-#                    -> prints a public deploy key. Add it as a READ-ONLY deploy key on the GitHub repository.
+#   Phase 1:         not needed while the repository is public (clones over HTTPS). For a private repo set
+#                    REPO_SSH=git@github.com:OWNER/REPO.git and run: sudo bash install.sh keygen (add the key read-only).
 #   Phase 2:         sudo APP_DOMAIN=app.example.com ADMIN_DOMAIN=admin.example.com \
 #                         LETSENCRYPT_EMAIL=you@example.com SUPERADMIN_EMAIL=you@example.com \
 #                         GIT_REF=ccr-7abcdccd-yxfp0a  bash install.sh install
@@ -13,7 +13,7 @@
 # (docs/implementation/ACTIVATION_GATE_REGISTER.md) is complete. This script does not and cannot change that.
 set -euo pipefail
 
-REPO_SSH="${REPO_SSH:-git@github.com:ainzkoji/cosmicforge-bot.git}"
+REPO_SSH="${REPO_SSH:-https://github.com/ainzkoji/cosmicforge-bot.git}"   # public repo: no deploy key needed
 GIT_REF="${GIT_REF:-main}"
 BASE=/opt/cosmicforge
 CODE=$BASE/cosmicforge-bot
