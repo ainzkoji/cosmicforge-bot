@@ -187,23 +187,38 @@ def test_the_production_factory_maps_a_fixed_amount_to_a_fixed_margin(owner):
 
 # ── 2. the owner's deployment, end to end ────────────────────────────────────────────────────────────────────
 
-def test_the_owner_fixed_120_is_approved_at_full_margin_with_resolved_leverage(owner):
-    """Hard risk keeps the fixed 120 USDT margin and resolves the leverage (balanced compound-risk limit:
-    0.225 / 5.33 % -> 4x). Notional 480, loss at the stop ~25.6 USDT = ~6.1 % of 417.58 USDT. Under the test
-    harness order budget (market entries allowed, no L-08 record) nothing refuses it -- the refusals come from
-    the governed limits below."""
+def test_a_fixed_120_is_a_ceiling_the_margin_is_shrunk_to_the_040_risk_limit(owner):
+    """The customer's 120 USDT is the MOST the bot may use per trade. The margin is shrunk (never raised) so the loss
+    at the stop stays inside 0.40 % of equity, and the saved setting is not rewritten."""
     configure(owner)
     before = saved(owner)
     owner.signal("1INCH")
     result = owner.process()
     risk = risk_payload(owner, result)
-    assert risk["status"] == "APPROVED" and risk["resolved_leverage"] == 4
-    assert risk["resolved_notional"] == pytest.approx(480.0)
-    assert risk["resolved_notional"] / risk["resolved_leverage"] == pytest.approx(120.0)
-    stop = ONE_INCH[4]
-    loss = risk["resolved_quantity"] * (ONE_INCH[8] - stop)
-    assert loss == pytest.approx(25.59, abs=0.05) and loss / OWNER_EQUITY == pytest.approx(0.0613, abs=0.001)
+    assert risk["status"] == "APPROVED"
+    stop = (ONE_INCH[8] - ONE_INCH[4]) / ONE_INCH[8]
+    margin = risk["resolved_notional"] / risk["resolved_leverage"]
+    assert 0 < margin < 120.0
+    loss = risk["resolved_quantity"] * (ONE_INCH[8] - ONE_INCH[4])
+    assert loss <= 0.004 * OWNER_EQUITY, "planned loss must fit the 0.40 % per-trade ceiling"
+    # the balanced risk level (0.25 % per trade) is stricter than the 0.40 % system ceiling: the stricter one binds
+    assert loss <= 0.0025 * OWNER_EQUITY, "the bot's own risk level binds when it is stricter than the ceiling"
+    assert loss >= 0.0025 * OWNER_EQUITY * 0.7, "and the position uses most of the allowance, not trade dust"
+    ceiling = result["details"]["fixed_amount_ceiling"] if "fixed_amount_ceiling" in result.get("details", {}) else None
+    if ceiling is not None:
+        assert ceiling["shrunk"] is True and ceiling["configured_allocation_changed"] is False
+        assert ceiling["user_margin_usdt"] == 120.0 and ceiling["stop_distance"] == pytest.approx(stop)
     assert saved(owner) == before
+
+
+def test_a_fixed_amount_that_already_fits_is_used_exactly(owner):
+    """Ceiling, not a target: a small amount that already fits the risk limit is traded as stated."""
+    configure(owner, allocation=2.0, capital=2.0)
+    owner.signal("1INCH")
+    result = owner.process()
+    risk = risk_payload(owner, result)
+    assert risk["status"] == "APPROVED"
+    assert risk["resolved_notional"] / risk["resolved_leverage"] == pytest.approx(2.0, rel=0.02)
 
 
 def test_no_leverage_lets_a_fixed_120_margin_fit_the_040_limit_at_a_53_percent_stop():
@@ -216,21 +231,27 @@ def test_no_leverage_lets_a_fixed_120_margin_fit_the_040_limit_at_a_53_percent_s
     assert 120.0 * 1 * 0.0139 <= ceiling < 120.0 * 1 * 0.0140           # the widest stop 120 USDT at 1x fits: ~1.39 %
 
 
-def test_the_owner_trade_is_refused_by_the_experimental_demo_limit_with_an_explanation(owner, monkeypatch):
+def test_the_shrunk_owner_trade_fits_the_experimental_demo_cap_and_executes(owner, monkeypatch):
     configure(owner)
     before = saved(owner)
     experimental_grant(owner, monkeypatch, cap="100.0")
     owner.signal("1INCH")
     result = owner.process()
-    assert result["boundary"]["status"] == "GOVERNANCE_NOT_AUTHORIZED"
-    assert result["reason"] == "EXPERIMENTAL_DEMO_NOTIONAL_LIMIT_EXCEEDED:480.0>100.0"
-    why = result["refusal_explanation"]
-    assert (why["margin_usdt"], why["leverage"], why["notional_usdt"]) == (pytest.approx(120.0), 4.0, pytest.approx(480.0))
-    assert why["configured_allocation_changed"] is False and why["order_resized"] is False
-    assert "not changed" in why["message"] and "not resized" in why["message"]
-    owner.client.place_order.assert_not_called()
+    assert result["boundary"]["status"] == "EXECUTED"
+    owner.client.place_order.assert_called()
     assert saved(owner) == before
-    json.dumps(result, default=str)   # the evaluation record stays serialisable
+
+
+def test_the_experimental_demo_cap_still_refuses_an_order_above_it_and_never_resizes(owner, monkeypatch):
+    configure(owner)
+    experimental_grant(owner, monkeypatch, cap="10.0")
+    owner.signal("1INCH")
+    result = owner.process()
+    assert result["boundary"]["status"] == "GOVERNANCE_NOT_AUTHORIZED"
+    assert result["reason"].startswith("EXPERIMENTAL_DEMO_NOTIONAL_LIMIT_EXCEEDED:") and result["reason"].endswith(">10.0")
+    assert result["refusal_explanation"]["order_resized"] is False
+    owner.client.place_order.assert_not_called()
+    json.dumps(result, default=str)
 
 
 def test_with_the_real_tick_the_governed_market_entry_refuses_on_the_plans_own_spread_bound(owner, monkeypatch):
@@ -245,24 +266,13 @@ def test_with_the_real_tick_the_governed_market_entry_refuses_on_the_plans_own_s
     owner.client.place_order.assert_not_called()
 
 
-def test_the_owner_trade_is_refused_at_the_executable_price_for_risking_more_than_040(owner, monkeypatch):
+def test_the_governed_market_entry_accepts_the_shrunk_owner_trade_at_the_executable_price(owner, monkeypatch):
     configure(owner)
-    before = saved(owner)
     governed_market_policy(owner, monkeypatch, tick=FINE_TICK)
     owner.signal("1INCH")
     result = owner.process()
-    assert result["boundary"]["status"] == "ORDER_SPREADING_REFUSED"
-    assert result["reason"] == "EXECUTABLE_PRICE_RISK_EXCEEDED"
-    why = result["refusal_explanation"]
-    assert why["margin_usdt"] == pytest.approx(120.0) and why["leverage"] == 4.0
-    assert why["planned_risk_pct"] == pytest.approx(6.13, abs=0.05)
-    assert why["per_trade_risk_ceiling_pct"] == 0.40
-    assert why["max_risk_usdt_at_ceiling"] == pytest.approx(1.67, abs=0.01)
-    assert "0.40%" in why["message"] and "not changed" in why["message"]
-    entry = reason_registry.describe(result["reason"])
-    assert entry["severity"] == "blocked" and "0.40%" in entry["message"] and "not changed" in entry["message"]
-    owner.client.place_order.assert_not_called()
-    assert saved(owner) == before
+    assert result["boundary"]["status"] == "EXECUTED", result.get("reason")
+    owner.client.place_order.assert_called()
 
 
 # ── 3. the other allocation modes ────────────────────────────────────────────────────────────────────────────

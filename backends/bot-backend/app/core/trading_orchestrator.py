@@ -461,6 +461,41 @@ class TradingOrchestrator:
                 "allocation_pct": pct, "notional_usdt": notional_target, "margin_usdt": margin,
                 "leverage": leverage_resolution.leverage}
             kwargs["allocation_margin_usdt"] = margin
+        elif policy is not None and str(getattr(policy, "position_allocation_type", "") or "").lower() == "fixed_amount":
+            # A fixed amount per trade is the customer's CEILING on margin, never a promise to risk it all. The
+            # margin is shrunk (never raised) so the planned loss at the stop stays inside the system per-trade
+            # risk ceiling, with headroom for slippage. The saved setting is not rewritten, an order is never
+            # inflated, and the shrink is recorded in the evaluation (``fixed_amount_ceiling``).
+            from shared_lib.risk_levels import SYSTEM_PER_TRADE_RISK_CEILING_PCT
+            try:
+                user_margin = float(policy.position_allocation_value)
+                lev = float(leverage_resolution.leverage)
+                equity_f = float(current_equity)
+                ceiling_pct = min(float(SYSTEM_PER_TRADE_RISK_CEILING_PCT),
+                                  float(getattr(policy, "risk_per_trade", None) or 1.0) * 100.0)
+            except (TypeError, ValueError) as exc:
+                result["reason"] = "FIXED_ALLOCATION_UNRESOLVED"
+                return rejected((result["reason"],), RiskRejectionFamily.SIZING.value)
+            if not (user_margin > 0 and lev >= 1 and equity_f > 0 and stop_distance > 0):
+                result["reason"] = "FIXED_ALLOCATION_UNRESOLVED"
+                return rejected((result["reason"],), RiskRejectionFamily.SIZING.value)
+            # 0.8 keeps slippage and the spread from pushing the executable-price risk over the ceiling
+            max_loss = equity_f * ceiling_pct / 100.0 * 0.8
+            margin_cap = max_loss / stop_distance / lev
+            margin = min(user_margin, margin_cap)
+            min_notional = float(instrument_filters.get("min_notional") or 0.0)
+            if margin * lev < max(min_notional, 1e-9):
+                result["reason"] = "RISK_SIZE_BELOW_EXCHANGE_MINIMUM"
+                result["details"]["fixed_amount_ceiling"] = {
+                    "user_margin_usdt": user_margin, "margin_cap_usdt": margin_cap, "leverage": lev,
+                    "min_notional_usdt": min_notional}
+                return rejected((result["reason"],), RiskRejectionFamily.SIZING.value)
+            result["details"]["fixed_amount_ceiling"] = {
+                "user_margin_usdt": user_margin, "margin_usdt": margin, "margin_cap_usdt": margin_cap,
+                "leverage": lev, "notional_usdt": margin * lev, "stop_distance": stop_distance,
+                "per_trade_risk_ceiling_pct": ceiling_pct, "shrunk": margin < user_margin,
+                "configured_allocation_changed": False}
+            kwargs["allocation_margin_usdt"] = margin
         if atr is None:
             from app.policy.policy_engine import calculate_atr
 
