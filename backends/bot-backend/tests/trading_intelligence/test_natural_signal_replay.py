@@ -174,15 +174,17 @@ def test_recorded_signal_inside_the_stop_ceiling_reaches_the_broker(deployed, na
     assert result["orders_submitted"] and result["execution_permission"] == "ORDER_ACTIVE"
     risk = deployed.approved(result)
     assert risk["status"] == "APPROVED" and risk["resolved_leverage"] == leverage
-    # The user's fixed margin is neither shrunk nor converted to risk sizing,
-    # and the structural stop is the one CATI recorded.
-    assert risk["resolved_notional"] / risk["resolved_leverage"] == pytest.approx(MARGIN)
+    # The user's fixed amount is a CEILING: the margin is shrunk (never raised) so the loss at the stop fits the
+    # per-trade risk limit, and the structural stop is the one CATI recorded.
+    approved_margin = risk["resolved_notional"] / risk["resolved_leverage"]
+    assert 0 < approved_margin < MARGIN
+    assert risk["resolved_quantity"] * abs(_close - stop) <= 0.004 * EQUITY
     assert risk["resolved_stop_price"] == pytest.approx(stop)
     [order] = deployed.seen["orders"]
-    # Submitted margin: the full allocation less only step rounding and the
-    # executor's pre-entry headroom -- never above the user's 120 USDT.
+    # Submitted margin: the approved (shrunk) size less only step rounding and the executor's pre-entry headroom,
+    # never above the approved size and never above the user's 120 USDT.
     submitted_margin = float(order.qty) * deployed.client.last_price.return_value / leverage
-    assert 0.995 * MARGIN <= submitted_margin <= MARGIN
+    assert 0.9 * approved_margin <= submitted_margin <= min(approved_margin * 1.0001, MARGIN)
     assert order.side.value.upper() == ("BUY" if side == "LONG" else "SELL")
     [protection] = deployed.seen["protection"]
     assert float(protection.sl_price) == pytest.approx(stop, rel=2e-3)

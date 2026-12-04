@@ -483,6 +483,18 @@ class TradingOrchestrator:
             max_loss = equity_f * ceiling_pct / 100.0 * 0.8
             margin_cap = max_loss / stop_distance / lev
             margin = min(user_margin, margin_cap)
+            step = float(instrument_filters.get("qty_step") or 0.0)
+            if margin < user_margin and step > 0 and price > 0:
+                # A shrunk size is small, so exchange step rounding would be material and preflight would refuse it.
+                # Round the quantity DOWN to the step here (never up), leaving one step of headroom for the
+                # executor's pre-entry margin buffer, and take the margin from that exact quantity.
+                steps = int(margin * lev / price / step) - 1
+                if steps < 1:
+                    result["reason"] = "RISK_SIZE_BELOW_EXCHANGE_MINIMUM"
+                    result["details"]["fixed_amount_ceiling"] = {
+                        "user_margin_usdt": user_margin, "margin_cap_usdt": margin_cap, "leverage": lev, "qty_step": step}
+                    return rejected((result["reason"],), RiskRejectionFamily.SIZING.value)
+                margin = steps * step * price / lev
             min_notional = float(instrument_filters.get("min_notional") or 0.0)
             if margin * lev < max(min_notional, 1e-9):
                 result["reason"] = "RISK_SIZE_BELOW_EXCHANGE_MINIMUM"
